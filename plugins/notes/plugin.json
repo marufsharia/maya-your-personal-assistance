@@ -1,0 +1,6 @@
+{
+  "id": "notes",
+  "name": "Quick Notes",
+  "version": "0.1.0",
+  "entry": "lib/features/notes/presentation/notes_page.dart"
+}

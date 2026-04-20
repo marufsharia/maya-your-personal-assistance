@@ -1,0 +1,6 @@
+{
+  "id": "ai_tools",
+  "name": "AI Tools",
+  "version": "0.1.0",
+  "entry": "lib/features/ai/presentation/ai_tools_page.dart"
+}

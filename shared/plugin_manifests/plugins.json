@@ -1,0 +1,34 @@
+{
+  "plugins": [
+    {
+      "id": "command_bar",
+      "enabled": true,
+      "path": "plugins/command_bar"
+    },
+    {
+      "id": "clipboard",
+      "enabled": true,
+      "path": "plugins/clipboard"
+    },
+    {
+      "id": "translator",
+      "enabled": true,
+      "path": "plugins/translator"
+    },
+    {
+      "id": "ai_tools",
+      "enabled": true,
+      "path": "plugins/ai_tools"
+    },
+    {
+      "id": "voice",
+      "enabled": true,
+      "path": "plugins/voice"
+    },
+    {
+      "id": "notes",
+      "enabled": true,
+      "path": "plugins/notes"
+    }
+  ]
+}

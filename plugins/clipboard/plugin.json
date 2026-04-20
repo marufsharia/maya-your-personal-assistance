@@ -1,0 +1,6 @@
+{
+  "id": "clipboard",
+  "name": "Clipboard Manager",
+  "version": "0.1.0",
+  "entry": "lib/features/clipboard/presentation/clipboard_page.dart"
+}

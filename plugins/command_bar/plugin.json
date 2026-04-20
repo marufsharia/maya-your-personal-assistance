@@ -1,0 +1,6 @@
+{
+  "id": "command_bar",
+  "name": "Command Bar",
+  "version": "0.1.0",
+  "entry": "lib/features/command_bar/presentation/command_bar_page.dart"
+}

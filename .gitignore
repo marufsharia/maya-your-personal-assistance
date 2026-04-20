@@ -1,0 +1,20 @@
+# Flutter
+**/.dart_tool/
+**/.packages
+**/build/
+**/.flutter-plugins
+**/.flutter-plugins-dependencies
+
+# Python
+**/__pycache__/
+**/.pytest_cache/
+**/.venv/
+**/*.pyc
+
+# Env / secrets
+.env
+.env.*
+
+# OS
+.DS_Store
+Thumbs.db

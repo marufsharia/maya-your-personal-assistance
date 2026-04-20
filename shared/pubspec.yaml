@@ -1,0 +1,5 @@
+name: maya_shared
+description: Shared contracts and plugin descriptors for Maya
+version: 0.1.0+1
+environment:
+  sdk: ">=3.4.0 <4.0.0"

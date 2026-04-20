@@ -1,0 +1,6 @@
+{
+  "id": "voice",
+  "name": "Voice Dictation",
+  "version": "0.1.0",
+  "entry": "lib/features/voice/presentation/voice_page.dart"
+}

@@ -1,0 +1,6 @@
+{
+  "id": "translator",
+  "name": "Translator",
+  "version": "0.1.0",
+  "entry": "lib/features/translator/presentation/translator_page.dart"
+}
