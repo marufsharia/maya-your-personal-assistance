@@ -28,3 +28,16 @@ class AiTextResponse(BaseModel):
 class SpeechToTextResponse(BaseModel):
     text: str
     language: str
+
+
+class RuntimeAiSettingsRequest(BaseModel):
+    provider: str | None = None
+    model: str | None = None
+    gemini_api_key: str | None = None
+
+
+class RuntimeAiSettingsResponse(BaseModel):
+    provider: str
+    model: str
+    has_runtime_gemini_key: bool
+    has_default_gemini_key: bool

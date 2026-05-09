@@ -11,6 +11,24 @@ Endpoints:
 
 The service is isolated so the Flutter client can call it over REST and subscribe to streaming updates over WebSocket.
 
+## Gemini Provider Configuration
+
+Set these environment variables before starting the service:
+
+```
+MAYA_AI_PROVIDER=gemini
+GEMINI_API_KEY=<your_gemini_api_key>
+GEMINI_MODEL=gemini-1.5-flash
+```
+
+Optional:
+
+```
+GEMINI_TIMEOUT_SECONDS=30
+```
+
+The `GET /health` endpoint reports provider and Gemini configuration status.
+
 ## Run On Windows
 
 1. Open terminal in `backend/maya_ai_service`.

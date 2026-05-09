@@ -1,0 +1,11 @@
+[package]
+name = "maya_rust_window"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+winapi = { version = "0.3", features = ["winuser", "libloaderapi", "windef", "winnt", "processthreadsapi"] }
+libc = "0.2"

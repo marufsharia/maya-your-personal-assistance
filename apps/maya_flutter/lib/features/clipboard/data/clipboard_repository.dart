@@ -45,6 +45,11 @@ class ClipboardRepository {
     return _localStore.insertText(text.trim(), source: source);
   }
 
+  Future<ClipboardEntry> saveImageFile(String filePath,
+      {String source = 'image'}) {
+    return _localStore.insertImage(filePath.trim(), source: source);
+  }
+
   Future<void> setPinned(
       {required ClipboardEntry entry, required bool pinned}) {
     return _localStore.updatePin(id: entry.id, isPinned: pinned);
@@ -57,6 +62,10 @@ class ClipboardRepository {
 
   Future<void> copyToSystemClipboard(ClipboardEntry entry) async {
     await _localStore.incrementCopyCount(entry.id);
+    if (entry.type == 'image' && entry.imagePath != null) {
+      await Clipboard.setData(ClipboardData(text: entry.imagePath!));
+      return;
+    }
     await Clipboard.setData(ClipboardData(text: entry.content));
   }
 

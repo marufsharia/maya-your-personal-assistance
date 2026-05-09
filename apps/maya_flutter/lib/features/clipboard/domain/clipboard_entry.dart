@@ -1,3 +1,5 @@
+import 'package:path/path.dart' as p;
+
 class ClipboardEntry {
   const ClipboardEntry({
     required this.id,
@@ -12,12 +14,14 @@ class ClipboardEntry {
     required this.copyCount,
     required this.lastCopiedAt,
     required this.createdAt,
+    this.imagePath,
   });
 
   final int id;
   final String content;
   final String type;
   final String source;
+  final String? imagePath;
   final bool isPinned;
   final bool isFavorite;
   final String category;
@@ -30,11 +34,15 @@ class ClipboardEntry {
   int get charCount => content.runes.length;
 
   String get shortPreview {
+    if (imagePath != null) {
+      return '[Image] ${p.basename(imagePath!)}';
+    }
+
     final normalized = content.replaceAll('\n', ' ').trim();
-    if (normalized.length <= 120) {
+    if (normalized.length <= 140) {
       return normalized;
     }
-    return '${normalized.substring(0, 117)}...';
+    return '${normalized.substring(0, 137)}...';
   }
 
   ClipboardEntry copyWith({
@@ -50,6 +58,7 @@ class ClipboardEntry {
     int? copyCount,
     DateTime? lastCopiedAt,
     DateTime? createdAt,
+    String? imagePath,
   }) {
     return ClipboardEntry(
       id: id ?? this.id,
@@ -64,6 +73,7 @@ class ClipboardEntry {
       copyCount: copyCount ?? this.copyCount,
       lastCopiedAt: lastCopiedAt ?? this.lastCopiedAt,
       createdAt: createdAt ?? this.createdAt,
+      imagePath: imagePath ?? this.imagePath,
     );
   }
 
@@ -81,6 +91,7 @@ class ClipboardEntry {
       'copy_count': copyCount,
       'last_copied_at': lastCopiedAt?.toIso8601String(),
       'created_at': createdAt.toIso8601String(),
+      'image_path': imagePath,
     };
   }
 
@@ -104,6 +115,7 @@ class ClipboardEntry {
           ? null
           : DateTime.parse(map['last_copied_at'] as String),
       createdAt: DateTime.parse(map['created_at'] as String),
+      imagePath: map['image_path'] as String?,
     );
   }
 }

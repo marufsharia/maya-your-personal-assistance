@@ -29,6 +29,11 @@
       "id": "notes",
       "enabled": true,
       "path": "plugins/notes"
+    },
+    {
+      "id": "os_control",
+      "enabled": true,
+      "path": "plugins/os_control"
     }
   ]
 }

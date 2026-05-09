@@ -1,0 +1,3 @@
+class ClipboardController {
+  const ClipboardController();
+}

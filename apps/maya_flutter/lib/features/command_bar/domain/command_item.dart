@@ -1,8 +1,15 @@
 import 'package:flutter/material.dart';
 
-enum CommandCategory { navigation, app, files, web }
+enum CommandCategory { navigation, app, files, web, os, ai }
 
-enum CommandActionType { navigate, searchWeb, openAction }
+enum CommandActionType {
+  navigate,
+  searchWeb,
+  openAction,
+  systemSearch,
+  osControl,
+  aiQuery,
+}
 
 class CommandItem {
   const CommandItem({

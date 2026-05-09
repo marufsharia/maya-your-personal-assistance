@@ -9,15 +9,57 @@ class AiApiClient {
   AiApiClient({http.Client? client}) : _client = client ?? http.Client();
 
   final http.Client _client;
+  String _baseUrl = AppConfig.aiApiBaseUrl;
 
-  Uri _uri(String path) => Uri.parse('${AppConfig.aiApiBaseUrl}$path');
+  void setBaseUrl(String baseUrl) {
+    final normalized = baseUrl.trim();
+    if (normalized.isNotEmpty) {
+      _baseUrl = normalized;
+    }
+  }
+
+  Uri _uri(String path) => Uri.parse('$_baseUrl$path');
 
   Uri _wsUri() {
-    final base = Uri.parse(AppConfig.aiApiBaseUrl);
+    final base = Uri.parse(_baseUrl);
     return base.replace(
       scheme: base.scheme == 'https' ? 'wss' : 'ws',
       path: '/ws/ai',
     );
+  }
+
+  Future<Map<String, dynamic>> getRuntimeSettings() async {
+    final response = await _client.get(_uri('/runtime-settings'));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw Exception(
+          'AI service error ${response.statusCode}: ${response.body}');
+    }
+    return jsonDecode(response.body) as Map<String, dynamic>;
+  }
+
+  Future<Map<String, dynamic>> setRuntimeSettings({
+    required String provider,
+    required String model,
+    String? geminiApiKey,
+  }) async {
+    final payload = <String, dynamic>{
+      'provider': provider,
+      'model': model,
+    };
+    if (geminiApiKey != null) {
+      payload['gemini_api_key'] = geminiApiKey;
+    }
+
+    final response = await _client.post(
+      _uri('/runtime-settings'),
+      headers: {'Content-Type': 'application/json'},
+      body: jsonEncode(payload),
+    );
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw Exception(
+          'AI service error ${response.statusCode}: ${response.body}');
+    }
+    return jsonDecode(response.body) as Map<String, dynamic>;
   }
 
   Future<bool> checkHealth() async {

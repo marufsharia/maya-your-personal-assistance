@@ -1,0 +1,7 @@
+{
+  "id": "ai_tools",
+  "name": "AI",
+  "entryPoint": "lib/features/ai/presentation/ai_page.dart",
+  "version": "0.1.0",
+  "category": "ai"
+}

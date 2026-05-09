@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:sqflite/sqflite.dart';
@@ -42,7 +44,7 @@ class ClipboardLocalStore {
 
     _db = await openDatabase(
       dbPath,
-      version: 3,
+      version: 4,
       onCreate: (db, _) async {
         await _createSchema(db);
       },
@@ -64,6 +66,10 @@ class ClipboardLocalStore {
               "ALTER TABLE clipboard_items ADD COLUMN tags_csv TEXT NOT NULL DEFAULT ''");
           await db.execute(
               'ALTER TABLE clipboard_items ADD COLUMN is_sensitive INTEGER NOT NULL DEFAULT 0');
+        }
+        if (oldVersion < 4) {
+          await db.execute(
+              'ALTER TABLE clipboard_items ADD COLUMN image_path TEXT');
         }
       },
     );
@@ -190,6 +196,7 @@ class ClipboardLocalStore {
       'is_sensitive': sensitive ? 1 : 0,
       'copy_count': 0,
       'last_copied_at': null,
+      'image_path': null,
       'created_at': now.toIso8601String(),
     });
 
@@ -319,6 +326,80 @@ class ClipboardLocalStore {
     );
   }
 
+  Future<ClipboardEntry> insertImage(String filePath,
+      {required String source}) async {
+    final db = await _database();
+    final normalized = filePath.trim();
+    final now = DateTime.now();
+    const type = 'image';
+    final inferredCategory = _inferCategory(type);
+
+    final existing = await db.query(
+      'clipboard_items',
+      where: 'image_path = ?',
+      whereArgs: [normalized],
+      limit: 1,
+    );
+
+    if (existing.isNotEmpty) {
+      final entry = ClipboardEntry.fromMap(existing.first);
+      await db.update(
+        'clipboard_items',
+        {
+          'created_at': now.toIso8601String(),
+          'source': source,
+          'type': type,
+          'category': inferredCategory,
+          'image_path': normalized,
+        },
+        where: 'id = ?',
+        whereArgs: [entry.id],
+      );
+      final updated = entry.copyWith(
+        createdAt: now,
+        source: source,
+        type: type,
+        category: inferredCategory,
+        imagePath: normalized,
+      );
+      await _trimHistory(db);
+      return updated;
+    }
+
+    final id = await db.insert('clipboard_items', {
+      'content': p.basename(normalized),
+      'type': type,
+      'source': source,
+      'is_pinned': 0,
+      'is_favorite': 0,
+      'category': inferredCategory,
+      'tags_csv': '',
+      'is_sensitive': 0,
+      'copy_count': 0,
+      'last_copied_at': null,
+      'image_path': normalized,
+      'created_at': now.toIso8601String(),
+    });
+
+    await _trimHistory(db);
+
+    return ClipboardEntry(
+      id: id,
+      content: p.basename(normalized),
+      type: type,
+      source: source,
+      isPinned: false,
+      isFavorite: false,
+      category: inferredCategory,
+      tags: const [],
+      isSensitive: false,
+      copyCount: 0,
+      lastCopiedAt: null,
+      imagePath: normalized,
+      createdAt: now,
+    );
+  }
+
   Future<void> updateMetadata({
     required int id,
     required String category,
@@ -418,6 +499,7 @@ class ClipboardLocalStore {
         is_sensitive INTEGER NOT NULL DEFAULT 0,
         copy_count INTEGER NOT NULL DEFAULT 0,
         last_copied_at TEXT,
+        image_path TEXT,
         created_at TEXT NOT NULL
       )
     ''');
@@ -425,6 +507,8 @@ class ClipboardLocalStore {
 
   String _detectType(String value) {
     final text = value.trim();
+    final imagePattern =
+        RegExp(r'\.(png|jpe?g|bmp|gif|webp)', caseSensitive: false);
     final urlPattern = RegExp(r'^(https?:\/\/|www\.)', caseSensitive: false);
     final emailPattern = RegExp(r'^[\w\-.]+@[\w\-.]+\.[A-Za-z]{2,}$');
     final codePattern = RegExp(
@@ -432,6 +516,9 @@ class ClipboardLocalStore {
       caseSensitive: false,
     );
 
+    if (imagePattern.hasMatch(text) && File(text).existsSync()) {
+      return 'image';
+    }
     if (emailPattern.hasMatch(text)) {
       return 'email';
     }

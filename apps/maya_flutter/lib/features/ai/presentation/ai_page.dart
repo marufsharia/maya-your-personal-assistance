@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import '../domain/ai_compose_request.dart';
 import '../data/ai_repository.dart';
 import '../domain/ai_history_entry.dart';
+import '../domain/ai_runtime_settings.dart';
 
 class AiPage extends StatefulWidget {
   const AiPage({
@@ -25,12 +26,17 @@ class _AiPageState extends State<AiPage> {
   late final bool _ownsInputController;
   final _sourceLangController = TextEditingController(text: 'auto');
   final _targetLangController = TextEditingController(text: 'en');
+  final _baseUrlController = TextEditingController();
+  final _providerController = TextEditingController();
+  final _modelController = TextEditingController();
+  final _geminiApiKeyController = TextEditingController();
 
   String _output = '';
   String _tone = 'improve';
   bool _isLoading = false;
   bool _serviceHealthy = false;
   bool _streamingMode = true;
+  bool _savingSettings = false;
   List<AiHistoryEntry> _history = const [];
   AiComposeRequest? _lastHandledComposeRequest;
 
@@ -57,11 +63,130 @@ class _AiPageState extends State<AiPage> {
     }
     _sourceLangController.dispose();
     _targetLangController.dispose();
+    _baseUrlController.dispose();
+    _providerController.dispose();
+    _modelController.dispose();
+    _geminiApiKeyController.dispose();
     super.dispose();
   }
 
   Future<void> _bootstrap() async {
-    await Future.wait([_checkHealth(), _loadHistory()]);
+    await Future.wait([_loadRuntimeSettings(), _checkHealth(), _loadHistory()]);
+  }
+
+  Future<void> _loadRuntimeSettings() async {
+    final settings = await _repo.loadRuntimeSettings();
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _baseUrlController.text = settings.baseUrl;
+      _providerController.text = settings.provider;
+      _modelController.text = settings.model;
+      _geminiApiKeyController.text = settings.geminiApiKey;
+    });
+  }
+
+  Future<void> _saveRuntimeSettings() async {
+    final settings = AiRuntimeSettings(
+      baseUrl: _baseUrlController.text.trim(),
+      provider: _providerController.text.trim().isEmpty
+          ? 'gemini'
+          : _providerController.text.trim(),
+      model: _modelController.text.trim().isEmpty
+          ? 'gemini-1.5-flash'
+          : _modelController.text.trim(),
+      geminiApiKey: _geminiApiKeyController.text,
+    );
+
+    setState(() => _savingSettings = true);
+    try {
+      await _repo.saveRuntimeSettings(settings);
+      await _checkHealth();
+      if (!mounted) {
+        return;
+      }
+      _notify('AI runtime settings saved.');
+    } catch (error) {
+      if (!mounted) {
+        return;
+      }
+      _notify('Failed to save settings: $error');
+    } finally {
+      if (mounted) {
+        setState(() => _savingSettings = false);
+      }
+    }
+  }
+
+  Future<void> _openSettingsDialog() async {
+    await showDialog<void>(
+      context: context,
+      builder: (context) {
+        return AlertDialog(
+          title: const Text('AI Runtime Settings'),
+          content: SizedBox(
+            width: 520,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  TextField(
+                    controller: _baseUrlController,
+                    decoration: const InputDecoration(
+                      labelText: 'Base URL',
+                      hintText: 'http://127.0.0.1:8000',
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: _providerController,
+                    decoration: const InputDecoration(
+                      labelText: 'Provider',
+                      hintText: 'gemini | mock | mymemory',
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: _modelController,
+                    decoration: const InputDecoration(
+                      labelText: 'Model',
+                      hintText: 'gemini-1.5-flash',
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: _geminiApiKeyController,
+                    decoration: const InputDecoration(
+                      labelText: 'Gemini API Key (optional)',
+                    ),
+                    obscureText: true,
+                  ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(),
+              child: const Text('Cancel'),
+            ),
+            FilledButton.icon(
+              onPressed: _savingSettings
+                  ? null
+                  : () async {
+                      await _saveRuntimeSettings();
+                      if (context.mounted) {
+                        Navigator.of(context).pop();
+                      }
+                    },
+              icon: const Icon(Icons.save_rounded),
+              label: Text(_savingSettings ? 'Saving...' : 'Save'),
+            ),
+          ],
+        );
+      },
+    );
   }
 
   Future<void> _consumeComposeRequest() async {
@@ -239,6 +364,7 @@ class _AiPageState extends State<AiPage> {
         return;
       }
       setState(() => _serviceHealthy = false);
+      debugPrint('AI request failed: $error');
       _notify('AI request failed: $error');
     } finally {
       if (mounted) {
@@ -308,6 +434,12 @@ class _AiPageState extends State<AiPage> {
             ),
             const SizedBox(width: 8),
             OutlinedButton.icon(
+              onPressed: _savingSettings ? null : _openSettingsDialog,
+              icon: const Icon(Icons.tune_rounded),
+              label: const Text('AI Settings'),
+            ),
+            const SizedBox(width: 8),
+            OutlinedButton.icon(
               onPressed: _isLoading ? null : _clearHistory,
               icon: const Icon(Icons.delete_sweep_rounded),
               label: const Text('Clear History'),
@@ -316,215 +448,231 @@ class _AiPageState extends State<AiPage> {
         ),
         const SizedBox(height: 12),
         Expanded(
-          child: Row(
-            children: [
-              Expanded(
-                child: Card(
-                  child: Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text('Input',
-                            style: Theme.of(context).textTheme.titleMedium),
-                        const SizedBox(height: 10),
-                        Expanded(
-                          child: TextField(
-                            controller: _inputController,
-                            maxLines: null,
-                            expands: true,
-                            textAlignVertical: TextAlignVertical.top,
-                            decoration: const InputDecoration(
-                              hintText:
-                                  'Paste text and run rewrite, summarize, or translate.',
-                            ),
-                          ),
-                        ),
-                        const SizedBox(height: 10),
-                        Wrap(
-                          spacing: 8,
-                          runSpacing: 8,
-                          crossAxisAlignment: WrapCrossAlignment.center,
-                          children: [
-                            DropdownButton<String>(
-                              value: _tone,
-                              items: const [
-                                DropdownMenuItem(
-                                    value: 'improve', child: Text('Improve')),
-                                DropdownMenuItem(
-                                    value: 'formal', child: Text('Formal')),
-                                DropdownMenuItem(
-                                    value: 'casual', child: Text('Casual')),
-                              ],
-                              onChanged: (v) {
-                                if (v != null) {
-                                  setState(() => _tone = v);
-                                }
-                              },
-                            ),
-                            FilledButton(
-                              onPressed: _isLoading ? null : _runRewrite,
-                              child: const Text('Rewrite'),
-                            ),
-                            FilledButton.tonal(
-                              onPressed: _isLoading ? null : _runSummarize,
-                              child: const Text('Summarize'),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 10),
-                        Row(
-                          children: [
-                            Expanded(
-                              child: TextField(
-                                controller: _sourceLangController,
-                                decoration: const InputDecoration(
-                                    labelText: 'Source lang'),
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: TextField(
-                                controller: _targetLangController,
-                                decoration: const InputDecoration(
-                                    labelText: 'Target lang'),
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            OutlinedButton(
-                              onPressed: _isLoading ? null : _runTranslate,
-                              child: const Text('Translate'),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  children: [
-                    Expanded(
-                      child: Card(
-                        child: Padding(
-                          padding: const EdgeInsets.all(16),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Row(
-                                children: [
-                                  Text('Result',
-                                      style: Theme.of(context)
-                                          .textTheme
-                                          .titleMedium),
-                                  const Spacer(),
-                                  if (_isLoading)
-                                    const SizedBox(
-                                      width: 16,
-                                      height: 16,
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 2,
-                                      ),
-                                    ),
-                                ],
-                              ),
-                              const SizedBox(height: 10),
-                              Expanded(
-                                child: Container(
-                                  width: double.infinity,
-                                  padding: const EdgeInsets.all(12),
-                                  decoration: BoxDecoration(
-                                    borderRadius: BorderRadius.circular(12),
-                                    color: Theme.of(context)
-                                        .colorScheme
-                                        .surfaceContainerHighest
-                                        .withValues(alpha: 0.35),
-                                  ),
-                                  child: SelectableText(
-                                    _output.isEmpty
-                                        ? 'AI response will appear here.'
-                                        : _output,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    SizedBox(
-                      height: 220,
-                      child: Card(
-                        child: Padding(
-                          padding: const EdgeInsets.all(16),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Row(
-                                children: [
-                                  Text('History',
-                                      style: Theme.of(context)
-                                          .textTheme
-                                          .titleMedium),
-                                  const Spacer(),
-                                  Text('${_history.length} saved'),
-                                ],
-                              ),
-                              const SizedBox(height: 10),
-                              Expanded(
-                                child: _history.isEmpty
-                                    ? const Center(
-                                        child: Text('No AI history yet.'),
-                                      )
-                                    : ListView.separated(
-                                        itemCount: _history.length,
-                                        separatorBuilder: (_, __) =>
-                                            const SizedBox(height: 8),
-                                        itemBuilder: (context, index) {
-                                          final item = _history[index];
-                                          return ListTile(
-                                            dense: true,
-                                            contentPadding:
-                                                const EdgeInsets.symmetric(
-                                              horizontal: 8,
-                                            ),
-                                            leading: const Icon(
-                                              Icons.history_rounded,
-                                            ),
-                                            title: Text(item.operation),
-                                            subtitle: Text(
-                                              item.outputText,
-                                              maxLines: 2,
-                                              overflow: TextOverflow.ellipsis,
-                                            ),
-                                            trailing: Text(
-                                              _formatHistoryDate(
-                                                  item.createdAt),
-                                              style: Theme.of(context)
-                                                  .textTheme
-                                                  .bodySmall,
-                                            ),
-                                            onTap: () =>
-                                                _loadHistoryIntoEditor(item),
-                                          );
-                                        },
-                                      ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final isWide = constraints.maxWidth >= 960;
+              final children = [
+                // Input Section
+                isWide
+                    ? Expanded(
+                        flex: 1,
+                        child: _buildInputCard(context, isWide),
+                      )
+                    : _buildInputCard(context, isWide),
+
+                SizedBox(width: isWide ? 12 : 0, height: isWide ? 0 : 12),
+
+                // Result & History Section
+                isWide
+                    ? Expanded(
+                        flex: 1,
+                        child: _buildResultAndHistory(context, isWide),
+                      )
+                    : _buildResultAndHistory(context, isWide),
+              ];
+
+              return isWide
+                  ? Row(children: children)
+                  : SingleChildScrollView(
+                      padding: const EdgeInsets.only(bottom: 24),
+                      child: Column(children: children),
+                    );
+            },
           ),
         ),
       ],
+    );
+  }
+
+  Widget _buildInputCard(BuildContext context, bool isWide) {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: isWide ? MainAxisSize.max : MainAxisSize.min,
+          children: [
+            Text('Input', style: Theme.of(context).textTheme.titleMedium),
+            const SizedBox(height: 10),
+            isWide
+                ? Expanded(child: _buildInputField())
+                : SizedBox(height: 320, child: _buildInputField()),
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                DropdownButton<String>(
+                  value: _tone,
+                  items: const [
+                    DropdownMenuItem(value: 'improve', child: Text('Improve')),
+                    DropdownMenuItem(value: 'formal', child: Text('Formal')),
+                    DropdownMenuItem(value: 'casual', child: Text('Casual')),
+                  ],
+                  onChanged: (v) {
+                    if (v != null) {
+                      setState(() => _tone = v);
+                    }
+                  },
+                ),
+                FilledButton(
+                  onPressed: _isLoading ? null : _runRewrite,
+                  child: const Text('Rewrite'),
+                ),
+                FilledButton.tonal(
+                  onPressed: _isLoading ? null : _runSummarize,
+                  child: const Text('Summarize'),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _sourceLangController,
+                    decoration: const InputDecoration(labelText: 'Source lang'),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: TextField(
+                    controller: _targetLangController,
+                    decoration: const InputDecoration(labelText: 'Target lang'),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                OutlinedButton(
+                  onPressed: _isLoading ? null : _runTranslate,
+                  child: const Text('Translate'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildInputField() {
+    return TextField(
+      controller: _inputController,
+      maxLines: null,
+      expands: true,
+      textAlignVertical: TextAlignVertical.top,
+      decoration: const InputDecoration(
+        hintText: 'Paste text and run rewrite, summarize, or translate.',
+      ),
+    );
+  }
+
+  Widget _buildResultAndHistory(BuildContext context, bool isWide) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        // Result Card
+        isWide
+            ? Expanded(child: _buildResultCard(context))
+            : SizedBox(height: 400, child: _buildResultCard(context)),
+        const SizedBox(height: 12),
+        // History Card
+        SizedBox(
+          height: 220,
+          child: _buildHistoryCard(context),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildResultCard(BuildContext context) {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Text('Result', style: Theme.of(context).textTheme.titleMedium),
+                const Spacer(),
+                if (_isLoading)
+                  const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Expanded(
+              child: Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(12),
+                  color: Theme.of(context)
+                      .colorScheme
+                      .surfaceContainerHighest
+                      .withValues(alpha: 0.35),
+                ),
+                child: SelectableText(
+                  _output.isEmpty ? 'AI response will appear here.' : _output,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildHistoryCard(BuildContext context) {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Text('History', style: Theme.of(context).textTheme.titleMedium),
+                const Spacer(),
+                Text('${_history.length} saved'),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Expanded(
+              child: _history.isEmpty
+                  ? const Center(child: Text('No AI history yet.'))
+                  : ListView.separated(
+                      itemCount: _history.length,
+                      separatorBuilder: (_, __) => const SizedBox(height: 8),
+                      itemBuilder: (context, index) {
+                        final item = _history[index];
+                        return ListTile(
+                          dense: true,
+                          contentPadding:
+                              const EdgeInsets.symmetric(horizontal: 8),
+                          leading: const Icon(Icons.history_rounded),
+                          title: Text(item.operation),
+                          subtitle: Text(
+                            item.outputText,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          trailing: Text(
+                            _formatHistoryDate(item.createdAt),
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
+                          onTap: () => _loadHistoryIntoEditor(item),
+                        );
+                      },
+                    ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 

@@ -1,0 +1,6 @@
+{
+  "id": "os_control",
+  "name": "OS Control",
+  "version": "0.1.0",
+  "entry": "lib/features/os_control/presentation/os_control_page.dart"
+}

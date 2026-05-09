@@ -1,7 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_staggered_grid_view/flutter_staggered_grid_view.dart';
 import 'package:flutter/services.dart';
+import 'package:http/http.dart' as http;
 import 'package:share_plus/share_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -9,6 +14,12 @@ import '../../ai/data/ai_repository.dart';
 import '../data/clipboard_local_store.dart';
 import '../data/clipboard_repository.dart';
 import '../domain/clipboard_entry.dart';
+
+enum ClipboardViewMode {
+  list,
+  grid,
+  masonry,
+}
 
 class ClipboardPage extends StatefulWidget {
   const ClipboardPage({super.key});
@@ -21,7 +32,6 @@ class _ClipboardPageState extends State<ClipboardPage> {
   final _repository = ClipboardRepository();
   final _aiRepository = AiRepository();
   final _searchController = TextEditingController();
-  final _translateTargetController = TextEditingController(text: 'en');
 
   List<ClipboardEntry> _items = const [];
   ClipboardStats _stats = const ClipboardStats(
@@ -36,15 +46,21 @@ class _ClipboardPageState extends State<ClipboardPage> {
   bool _monitorEnabled = false;
   bool _privateMode = false;
   bool _hideSensitive = true;
-  bool _timelineView = false;
   bool _autoTranslateOnCapture = false;
   bool _showFloatingWidget = true;
   ClipboardSortMode _sortMode = ClipboardSortMode.newest;
+  ClipboardViewMode _viewMode = ClipboardViewMode.list;
   String _category = 'All';
+  String _translateTargetLanguage = 'en';
 
   Timer? _monitorTimer;
   String _lastObservedClipboard = '';
   final Set<int> _selectedIds = <int>{};
+  final Map<String, String?> _linkPreviewCache = <String, String?>{};
+
+  bool get _allVisibleSelected =>
+      _items.isNotEmpty &&
+      _items.every((item) => _selectedIds.contains(item.id));
 
   static const List<String> _categories = <String>[
     'All',
@@ -53,6 +69,19 @@ class _ClipboardPageState extends State<ClipboardPage> {
     'Code',
     'General',
   ];
+
+  static const Map<String, String> _translationLanguages = <String, String>{
+    'en': 'English',
+    'es': 'Spanish',
+    'fr': 'French',
+    'de': 'German',
+    'it': 'Italian',
+    'pt': 'Portuguese',
+    'ar': 'Arabic',
+    'bn': 'Bengali',
+    'hi': 'Hindi',
+    'ja': 'Japanese',
+  };
 
   static const Map<String, String> _templates = <String, String>{
     'Email Signature': 'Best regards,\nMaruf Sharia\nMaya Team',
@@ -72,7 +101,6 @@ class _ClipboardPageState extends State<ClipboardPage> {
   void dispose() {
     _monitorTimer?.cancel();
     _searchController.dispose();
-    _translateTargetController.dispose();
     super.dispose();
   }
 
@@ -126,15 +154,158 @@ class _ClipboardPageState extends State<ClipboardPage> {
         .showSnackBar(SnackBar(content: Text(message)));
   }
 
+  Future<void> _importImage() async {
+    const typeGroup = XTypeGroup(
+      label: 'images',
+      extensions: ['png', 'jpg', 'jpeg', 'bmp', 'gif', 'webp'],
+    );
+    final file = await openFile(acceptedTypeGroups: [typeGroup]);
+    if (file == null) {
+      return;
+    }
+
+    setState(() => _busy = true);
+    try {
+      await _repository.saveImageFile(file.path, source: 'image');
+      await _load();
+      if (!mounted) {
+        return;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Image imported into clipboard history.')),
+      );
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to import image: $error')),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _busy = false);
+      }
+    }
+  }
+
+  Future<void> _importImageAndExtractText() async {
+    const typeGroup = XTypeGroup(
+      label: 'images',
+      extensions: ['png', 'jpg', 'jpeg', 'bmp', 'gif', 'webp'],
+    );
+    final file = await openFile(acceptedTypeGroups: [typeGroup]);
+    if (file == null) {
+      return;
+    }
+
+    setState(() => _busy = true);
+    try {
+      await _repository.saveImageFile(file.path, source: 'screenshot');
+      final extracted = await _extractTextFromImageFile(file.path);
+      if (!mounted) {
+        return;
+      }
+      if (extracted.trim().isEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+              content: Text('Image imported, but no text was detected.')),
+        );
+      } else {
+        await _repository.saveManualText(extracted, source: 'ocr');
+        await _load();
+        if (!mounted) {
+          return;
+        }
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Screenshot text extracted and saved.')),
+        );
+      }
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('OCR failed: $error')),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _busy = false);
+      }
+    }
+  }
+
+  Future<String> _extractTextFromImageFile(String filePath) async {
+    final uri = Uri.parse('https://api.ocr.space/parse/image');
+    final request = http.MultipartRequest('POST', uri)
+      ..fields['apikey'] = 'helloworld'
+      ..fields['language'] = 'eng'
+      ..fields['isOverlayRequired'] = 'false'
+      ..files.add(await http.MultipartFile.fromPath('file', filePath));
+
+    final streamed = await request.send();
+    final response = await http.Response.fromStream(streamed);
+    if (response.statusCode != 200) {
+      throw Exception('OCR request failed with status ${response.statusCode}.');
+    }
+
+    final result = jsonDecode(response.body) as Map<String, dynamic>;
+    final parsed = result['ParsedResults'] as List<dynamic>?;
+    if (parsed == null || parsed.isEmpty) {
+      return '';
+    }
+
+    return (parsed.first['ParsedText'] as String?)?.trim() ?? '';
+  }
+
+  Future<void> _openImage(ClipboardEntry entry) async {
+    if (entry.imagePath == null) {
+      return;
+    }
+    final fileUri = Uri.file(entry.imagePath!);
+    if (await canLaunchUrl(fileUri)) {
+      await launchUrl(fileUri, mode: LaunchMode.externalApplication);
+    }
+  }
+
+  String _normalizeUrl(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+      return trimmed;
+    }
+    return 'https://$trimmed';
+  }
+
+  Future<String?> _fetchLinkTitle(String rawUrl) async {
+    final normalized = _normalizeUrl(rawUrl);
+    if (_linkPreviewCache.containsKey(normalized)) {
+      return _linkPreviewCache[normalized];
+    }
+
+    try {
+      final response = await http
+          .get(Uri.parse(normalized))
+          .timeout(const Duration(seconds: 8));
+      if (response.statusCode != 200) {
+        _linkPreviewCache[normalized] = null;
+        return null;
+      }
+      final html = response.body;
+      final match =
+          RegExp(r'<title>(.*?)<\/title>', caseSensitive: false, dotAll: true)
+              .firstMatch(html);
+      final title = match?.group(1)?.trim();
+      _linkPreviewCache[normalized] = title;
+      return title;
+    } catch (_) {
+      _linkPreviewCache[normalized] = null;
+      return null;
+    }
+  }
+
   Future<void> _autoTranslateAndStore(ClipboardEntry sourceEntry) async {
     try {
-      final target = _translateTargetController.text.trim().isEmpty
-          ? 'en'
-          : _translateTargetController.text.trim();
       final translated = await _aiRepository.translate(
         text: sourceEntry.content,
         sourceLanguage: 'auto',
-        targetLanguage: target,
+        targetLanguage: _translateTargetLanguage,
       );
       if (translated.trim().isNotEmpty) {
         await _repository.saveManualText(translated, source: 'translated');
@@ -258,11 +429,31 @@ class _ClipboardPageState extends State<ClipboardPage> {
   }
 
   Future<void> _deleteEntry(ClipboardEntry entry) async {
+    final shouldDelete = await _confirmAction(
+      title: 'Delete entry?',
+      message: 'This clipboard item will be removed permanently.',
+      confirmLabel: 'Delete',
+      destructive: true,
+    );
+    if (!shouldDelete) {
+      return;
+    }
     await _repository.deleteById(entry.id);
     await _load();
   }
 
   Future<void> _clearUnpinned() async {
+    final shouldClear = await _confirmAction(
+      title: 'Clear unpinned items?',
+      message:
+          'All unpinned clipboard entries will be deleted. Pinned entries remain safe.',
+      confirmLabel: 'Clear',
+      destructive: true,
+    );
+    if (!shouldClear) {
+      return;
+    }
+
     setState(() => _busy = true);
     await _repository.clearUnpinned();
     await _load();
@@ -360,6 +551,18 @@ class _ClipboardPageState extends State<ClipboardPage> {
     if (_selectedIds.isEmpty) {
       return;
     }
+
+    final shouldDelete = await _confirmAction(
+      title: 'Delete selected entries?',
+      message:
+          '${_selectedIds.length} selected items will be removed permanently.',
+      confirmLabel: 'Delete',
+      destructive: true,
+    );
+    if (!shouldDelete) {
+      return;
+    }
+
     await _repository.deleteMany(_selectedIds.toList(growable: false));
     await _load();
   }
@@ -555,18 +758,21 @@ class _ClipboardPageState extends State<ClipboardPage> {
   }
 
   Future<void> _runAiTranslate(ClipboardEntry entry) async {
-    final target = _translateTargetController.text.trim().isEmpty
-        ? 'en'
-        : _translateTargetController.text.trim();
     await _runAiAndSave(
       operation: () => _aiRepository.translate(
         text: entry.content,
         sourceLanguage: 'auto',
-        targetLanguage: target,
+        targetLanguage: _translateTargetLanguage,
       ),
       source: 'ai_translate',
     );
   }
+
+  String get _filterStateKey =>
+      '${_pinnedOnly ? 1 : 0}${_favoritesOnly ? 1 : 0}${_recentOnly ? 1 : 0}${_privateMode ? 1 : 0}${_hideSensitive ? 1 : 0}${_showFloatingWidget ? 1 : 0}${_autoTranslateOnCapture ? 1 : 0}|${_sortMode.name}|${_viewMode.name}|$_category|${_searchController.text}|$_translateTargetLanguage';
+
+  String get _listStateKey =>
+      '$_filterStateKey|${_items.map((item) => item.id).join(',')}';
 
   Future<void> _runAiAndSave({
     required Future<String> Function() operation,
@@ -603,6 +809,10 @@ class _ClipboardPageState extends State<ClipboardPage> {
     if (entry.type == 'email') {
       final uri = Uri.parse('mailto:${entry.content.trim()}');
       await launchUrl(uri);
+      return;
+    }
+    if (entry.type == 'image' && entry.imagePath != null) {
+      await _openImage(entry);
       return;
     }
     if (entry.type == 'link') {
@@ -697,9 +907,109 @@ class _ClipboardPageState extends State<ClipboardPage> {
     );
   }
 
+  void _toggleSelectAllVisible() {
+    if (_items.isEmpty) {
+      return;
+    }
+    setState(() {
+      if (_allVisibleSelected) {
+        for (final item in _items) {
+          _selectedIds.remove(item.id);
+        }
+      } else {
+        for (final item in _items) {
+          _selectedIds.add(item.id);
+        }
+      }
+    });
+  }
+
+  Future<void> _handleEntryMenuAction(
+      ClipboardEntry item, String action) async {
+    switch (action) {
+      case 'quick_replace':
+        await _quickReplaceAndCopy(item);
+        return;
+      case 'duplicate':
+        await _createManualEntry(seed: item.content);
+        return;
+      case 'edit':
+        await _editEntry(item);
+        return;
+      case 'share':
+        await _shareEntry(item);
+        return;
+      case 'ai_rewrite':
+        await _runAiRewrite(item);
+        return;
+      case 'ai_summarize':
+        await _runAiSummarize(item);
+        return;
+      case 'ai_translate':
+        await _runAiTranslate(item);
+        return;
+      case 'context':
+        await _contextAction(item);
+        return;
+      case 'delete':
+        await _deleteEntry(item);
+        return;
+      default:
+        return;
+    }
+  }
+
+  Future<bool> _confirmAction({
+    required String title,
+    required String message,
+    required String confirmLabel,
+    bool destructive = false,
+  }) async {
+    final result = await showDialog<bool>(
+      context: context,
+      builder: (context) {
+        return AlertDialog(
+          title: Text(title),
+          content: Text(message),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              style: destructive
+                  ? FilledButton.styleFrom(
+                      backgroundColor: Theme.of(context).colorScheme.error,
+                      foregroundColor: Theme.of(context).colorScheme.onError,
+                    )
+                  : null,
+              onPressed: () => Navigator.of(context).pop(true),
+              child: Text(confirmLabel),
+            ),
+          ],
+        );
+      },
+    );
+    return result ?? false;
+  }
+
   @override
   Widget build(BuildContext context) {
     final selectedCount = _selectedIds.length;
+    final colorScheme = Theme.of(context).colorScheme;
+    final compactLayout = MediaQuery.of(context).size.width < 960;
+    final hasSearch = _searchController.text.trim().isNotEmpty;
+    final activeFilterCount = <bool>[
+      hasSearch,
+      _pinnedOnly,
+      _favoritesOnly,
+      _recentOnly,
+      _privateMode,
+      _hideSensitive,
+      _category != 'All',
+      _sortMode != ClipboardSortMode.newest,
+      _autoTranslateOnCapture,
+    ].where((value) => value).length;
 
     return Shortcuts(
       shortcuts: const <ShortcutActivator, Intent>{
@@ -721,272 +1031,648 @@ class _ClipboardPageState extends State<ClipboardPage> {
         },
         child: Stack(
           children: [
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  crossAxisAlignment: WrapCrossAlignment.center,
+            Container(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: [
+                    colorScheme.surface,
+                    colorScheme.surfaceContainerLowest,
+                  ],
+                ),
+              ),
+              child: SingleChildScrollView(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
                   children: [
-                    SizedBox(
-                      width: 360,
-                      child: TextField(
-                        controller: _searchController,
-                        onChanged: (_) => _load(),
-                        decoration: const InputDecoration(
-                          prefixIcon: Icon(Icons.search_rounded),
-                          hintText: 'Smart search (e.g. last copied code)',
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(16),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(16),
+                        color: colorScheme.surfaceContainerHigh
+                            .withValues(alpha: 0.65),
+                        border: Border.all(color: colorScheme.outlineVariant),
+                      ),
+                      child: Wrap(
+                        spacing: 10,
+                        runSpacing: 10,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text('Maya Clipboard',
+                                  style: Theme.of(context)
+                                      .textTheme
+                                      .headlineSmall),
+                              const SizedBox(height: 4),
+                              Text(
+                                'Capture text, images, and links with OCR, previews, and one-tap reuse.',
+                                style: Theme.of(context).textTheme.bodyMedium,
+                              ),
+                              const SizedBox(height: 12),
+                              const Wrap(
+                                spacing: 8,
+                                runSpacing: 8,
+                                children: [
+                                  Chip(
+                                    visualDensity: VisualDensity.compact,
+                                    avatar: Icon(Icons.image_rounded, size: 16),
+                                    label: Text('Image history'),
+                                  ),
+                                  Chip(
+                                    visualDensity: VisualDensity.compact,
+                                    avatar: Icon(Icons.document_scanner_rounded,
+                                        size: 16),
+                                    label: Text('OCR capture'),
+                                  ),
+                                  Chip(
+                                    visualDensity: VisualDensity.compact,
+                                    avatar: Icon(Icons.link_rounded, size: 16),
+                                    label: Text('Link preview'),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
+                          const SizedBox(width: 10),
+                          FilledButton.icon(
+                            onPressed: _busy ? null : _captureCurrentClipboard,
+                            icon: const Icon(Icons.content_paste_go_rounded),
+                            label: const Text('Capture Now'),
+                          ),
+                          OutlinedButton.icon(
+                            onPressed: _busy ? null : _createManualEntry,
+                            icon: const Icon(Icons.add_rounded),
+                            label: const Text('New Entry'),
+                          ),
+                          OutlinedButton.icon(
+                            onPressed: _busy ? null : _importImage,
+                            icon: const Icon(Icons.image_rounded),
+                            label: const Text('Import Image'),
+                          ),
+                          OutlinedButton.icon(
+                            onPressed:
+                                _busy ? null : _importImageAndExtractText,
+                            icon: const Icon(Icons.text_snippet_rounded),
+                            label: const Text('OCR Image'),
+                          ),
+                          OutlinedButton.icon(
+                            onPressed: _busy ? null : _toggleMonitor,
+                            icon: Icon(_monitorEnabled
+                                ? Icons.pause_circle_rounded
+                                : Icons.play_circle_rounded),
+                            label: Text(_monitorEnabled
+                                ? 'Stop Monitor'
+                                : 'Start Monitor'),
+                          ),
+                          OutlinedButton.icon(
+                            onPressed: _toggleSelectionMode,
+                            icon: Icon(_multiSelect
+                                ? Icons.checklist_rtl_rounded
+                                : Icons.checklist_rounded),
+                            label: Text(
+                                _multiSelect ? 'Selection On' : 'Selection'),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        children: [
+                          _MetricCard(
+                              label: 'Total',
+                              value: _stats.total.toString(),
+                              icon: Icons.inventory_2_rounded),
+                          const SizedBox(width: 8),
+                          _MetricCard(
+                              label: 'Pinned',
+                              value: _stats.pinned.toString(),
+                              icon: Icons.push_pin_rounded),
+                          const SizedBox(width: 8),
+                          _MetricCard(
+                              label: 'Favorites',
+                              value: _stats.favorites.toString(),
+                              icon: Icons.star_rounded),
+                          const SizedBox(width: 8),
+                          _MetricCard(
+                              label: 'Sensitive',
+                              value: _stats.sensitive.toString(),
+                              icon: Icons.privacy_tip_rounded),
+                          const SizedBox(width: 8),
+                          _MetricCard(
+                              label: 'Last 24h',
+                              value: _stats.last24Hours.toString(),
+                              icon: Icons.schedule_rounded),
+                          const SizedBox(width: 8),
+                          _MetricCard(
+                            label: 'Mode',
+                            value: _monitorEnabled ? 'Monitoring' : 'Manual',
+                            icon: _monitorEnabled
+                                ? Icons.podcasts_rounded
+                                : Icons.touch_app_rounded,
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    AnimatedContainer(
+                      duration: const Duration(milliseconds: 240),
+                      curve: Curves.easeOutCubic,
+                      width: double.infinity,
+                      padding: const EdgeInsets.fromLTRB(14, 14, 14, 12),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(16),
+                        color: colorScheme.surfaceContainerLow
+                            .withValues(alpha: 0.78),
+                        border: Border.all(
+                          color: activeFilterCount > 0
+                              ? colorScheme.primary.withValues(alpha: 0.55)
+                              : colorScheme.outlineVariant,
+                          width: activeFilterCount > 0 ? 1.3 : 1,
+                        ),
+                        boxShadow: [
+                          BoxShadow(
+                            color: colorScheme.shadow.withValues(alpha: 0.06),
+                            blurRadius: 12,
+                            offset: const Offset(0, 4),
+                          ),
+                        ],
+                      ),
+                      child: ConstrainedBox(
+                        constraints: BoxConstraints(
+                          maxHeight: MediaQuery.of(context).size.height * 0.52,
+                        ),
+                        child: SingleChildScrollView(
+                          physics: const ClampingScrollPhysics(),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Wrap(
+                                spacing: 8,
+                                runSpacing: 8,
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                children: [
+                                  Container(
+                                    width: 34,
+                                    height: 34,
+                                    decoration: BoxDecoration(
+                                      color: colorScheme.primaryContainer,
+                                      borderRadius: BorderRadius.circular(10),
+                                    ),
+                                    child: Icon(
+                                      Icons.tune_rounded,
+                                      size: 18,
+                                      color: colorScheme.onPrimaryContainer,
+                                    ),
+                                  ),
+                                  Text(
+                                    'Filters & Sorting',
+                                    style:
+                                        Theme.of(context).textTheme.titleMedium,
+                                  ),
+                                  if (activeFilterCount > 0)
+                                    Chip(
+                                      avatar: const Icon(
+                                          Icons.filter_alt_rounded,
+                                          size: 16),
+                                      label: Text('$activeFilterCount active'),
+                                    ),
+                                  PopupMenuButton<String>(
+                                    tooltip: 'Templates',
+                                    onSelected: _insertTemplate,
+                                    itemBuilder: (context) => _templates.keys
+                                        .map((key) => PopupMenuItem<String>(
+                                            value: key, child: Text(key)))
+                                        .toList(growable: false),
+                                    child: const Chip(label: Text('Templates')),
+                                  ),
+                                  TextButton.icon(
+                                    onPressed: _clearFilters,
+                                    icon: const Icon(Icons.restart_alt_rounded),
+                                    label: const Text('Reset'),
+                                  ),
+                                  if (_multiSelect)
+                                    Chip(
+                                        label: Text('$selectedCount selected')),
+                                ],
+                              ),
+                              const SizedBox(height: 10),
+                              if (compactLayout)
+                                Column(
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.stretch,
+                                  children: [
+                                    TextField(
+                                      controller: _searchController,
+                                      onChanged: (_) => _load(),
+                                      decoration: InputDecoration(
+                                        prefixIcon:
+                                            const Icon(Icons.search_rounded),
+                                        hintText:
+                                            'Search by text, source, type, category, tags',
+                                        filled: true,
+                                        fillColor: colorScheme.surface,
+                                        suffixIcon: hasSearch
+                                            ? IconButton(
+                                                onPressed: () {
+                                                  _searchController.clear();
+                                                  _load();
+                                                },
+                                                icon: const Icon(
+                                                    Icons.close_rounded),
+                                              )
+                                            : null,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 8),
+                                    Wrap(
+                                      spacing: 8,
+                                      runSpacing: 8,
+                                      children: [
+                                        FilledButton.tonalIcon(
+                                          onPressed:
+                                              _busy ? null : _autoCleanOld,
+                                          icon: const Icon(
+                                              Icons.auto_delete_rounded),
+                                          label: const Text('Auto Clean'),
+                                        ),
+                                        FilledButton.tonalIcon(
+                                          onPressed:
+                                              _busy ? null : _clearUnpinned,
+                                          icon: const Icon(
+                                              Icons.cleaning_services_rounded),
+                                          label: const Text('Clear Unpinned'),
+                                        ),
+                                      ],
+                                    ),
+                                  ],
+                                )
+                              else
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: TextField(
+                                        controller: _searchController,
+                                        onChanged: (_) => _load(),
+                                        decoration: InputDecoration(
+                                          prefixIcon:
+                                              const Icon(Icons.search_rounded),
+                                          hintText:
+                                              'Search by text, source, type, category, tags',
+                                          filled: true,
+                                          fillColor: colorScheme.surface,
+                                          suffixIcon: hasSearch
+                                              ? IconButton(
+                                                  onPressed: () {
+                                                    _searchController.clear();
+                                                    _load();
+                                                  },
+                                                  icon: const Icon(
+                                                      Icons.close_rounded),
+                                                )
+                                              : null,
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    FilledButton.tonalIcon(
+                                      onPressed: _busy ? null : _autoCleanOld,
+                                      icon:
+                                          const Icon(Icons.auto_delete_rounded),
+                                      label: const Text('Auto Clean'),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    FilledButton.tonalIcon(
+                                      onPressed: _busy ? null : _clearUnpinned,
+                                      icon: const Icon(
+                                          Icons.cleaning_services_rounded),
+                                      label: const Text('Clear Unpinned'),
+                                    ),
+                                  ],
+                                ),
+                              Text(
+                                'View Mode',
+                                style: Theme.of(context).textTheme.labelLarge,
+                              ),
+                              const SizedBox(height: 8),
+                              SegmentedButton<ClipboardViewMode>(
+                                segments: const [
+                                  ButtonSegment<ClipboardViewMode>(
+                                    value: ClipboardViewMode.list,
+                                    icon: Icon(Icons.view_stream_rounded),
+                                    label: Text('List'),
+                                  ),
+                                  ButtonSegment<ClipboardViewMode>(
+                                    value: ClipboardViewMode.grid,
+                                    icon: Icon(Icons.grid_view_rounded),
+                                    label: Text('Grid'),
+                                  ),
+                                  ButtonSegment<ClipboardViewMode>(
+                                    value: ClipboardViewMode.masonry,
+                                    icon:
+                                        Icon(Icons.dashboard_customize_rounded),
+                                    label: Text('Masonry'),
+                                  ),
+                                ],
+                                selected: <ClipboardViewMode>{_viewMode},
+                                onSelectionChanged: (selection) {
+                                  if (selection.isEmpty) {
+                                    return;
+                                  }
+                                  setState(() => _viewMode = selection.first);
+                                },
+                              ),
+                              const SizedBox(height: 12),
+                              Text(
+                                'Quick Toggles',
+                                style: Theme.of(context).textTheme.labelLarge,
+                              ),
+                              const SizedBox(height: 8),
+                              Wrap(
+                                spacing: 8,
+                                runSpacing: 8,
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                children: [
+                                  FilterChip(
+                                    showCheckmark: false,
+                                    avatar: const Icon(Icons.push_pin_rounded,
+                                        size: 16),
+                                    label: const Text('Pinned'),
+                                    selected: _pinnedOnly,
+                                    onSelected: (value) {
+                                      setState(() => _pinnedOnly = value);
+                                      _load();
+                                    },
+                                  ),
+                                  FilterChip(
+                                    showCheckmark: false,
+                                    avatar: const Icon(Icons.star_rounded,
+                                        size: 16),
+                                    label: const Text('Favorites'),
+                                    selected: _favoritesOnly,
+                                    onSelected: (value) {
+                                      setState(() => _favoritesOnly = value);
+                                      _load();
+                                    },
+                                  ),
+                                  FilterChip(
+                                    showCheckmark: false,
+                                    avatar: const Icon(Icons.schedule_rounded,
+                                        size: 16),
+                                    label: const Text('Last 24h'),
+                                    selected: _recentOnly,
+                                    onSelected: (value) {
+                                      setState(() => _recentOnly = value);
+                                      _load();
+                                    },
+                                  ),
+                                  FilterChip(
+                                    showCheckmark: false,
+                                    avatar: const Icon(Icons.timeline_rounded,
+                                        size: 16),
+                                    label: const Text('Recent first'),
+                                    selected:
+                                        _sortMode == ClipboardSortMode.newest,
+                                    onSelected: (value) {
+                                      if (!value) {
+                                        return;
+                                      }
+                                      setState(() =>
+                                          _sortMode = ClipboardSortMode.newest);
+                                      _load();
+                                    },
+                                  ),
+                                  FilterChip(
+                                    showCheckmark: false,
+                                    avatar: const Icon(Icons.lock_rounded,
+                                        size: 16),
+                                    label: const Text('Private mode'),
+                                    selected: _privateMode,
+                                    onSelected: (value) =>
+                                        setState(() => _privateMode = value),
+                                  ),
+                                  FilterChip(
+                                    showCheckmark: false,
+                                    avatar: const Icon(
+                                        Icons.visibility_off_rounded,
+                                        size: 16),
+                                    label: const Text('Hide sensitive'),
+                                    selected: _hideSensitive,
+                                    onSelected: (value) =>
+                                        setState(() => _hideSensitive = value),
+                                  ),
+                                  FilterChip(
+                                    showCheckmark: false,
+                                    avatar: const Icon(
+                                        Icons.picture_in_picture_rounded,
+                                        size: 16),
+                                    label: const Text('Floating panel'),
+                                    selected: _showFloatingWidget,
+                                    onSelected: (value) => setState(
+                                        () => _showFloatingWidget = value),
+                                  ),
+                                  FilterChip(
+                                    showCheckmark: false,
+                                    avatar: const Icon(Icons.translate_rounded,
+                                        size: 16),
+                                    label: const Text('Auto translate capture'),
+                                    selected: _autoTranslateOnCapture,
+                                    onSelected: (value) => setState(
+                                        () => _autoTranslateOnCapture = value),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 12),
+                              Text(
+                                'Organization',
+                                style: Theme.of(context).textTheme.labelLarge,
+                              ),
+                              const SizedBox(height: 8),
+                              Wrap(
+                                spacing: 8,
+                                runSpacing: 8,
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                children: [
+                                  SizedBox(
+                                    width: 190,
+                                    child: DropdownButtonFormField<String>(
+                                      initialValue: _translateTargetLanguage,
+                                      decoration: const InputDecoration(
+                                        labelText: 'Translate to',
+                                        border: OutlineInputBorder(),
+                                        isDense: true,
+                                      ),
+                                      onChanged: (value) {
+                                        if (value == null) {
+                                          return;
+                                        }
+                                        setState(() =>
+                                            _translateTargetLanguage = value);
+                                      },
+                                      items: _translationLanguages.entries
+                                          .map(
+                                            (entry) => DropdownMenuItem<String>(
+                                              value: entry.key,
+                                              child: Text(
+                                                  '${entry.value} (${entry.key.toUpperCase()})'),
+                                            ),
+                                          )
+                                          .toList(growable: false),
+                                    ),
+                                  ),
+                                  SizedBox(
+                                    width: 170,
+                                    child: DropdownButtonFormField<String>(
+                                      initialValue: _category,
+                                      decoration: const InputDecoration(
+                                        labelText: 'Category',
+                                        border: OutlineInputBorder(),
+                                        isDense: true,
+                                      ),
+                                      onChanged: (value) {
+                                        if (value == null) {
+                                          return;
+                                        }
+                                        setState(() => _category = value);
+                                        _load();
+                                      },
+                                      items: _categories
+                                          .map((item) => DropdownMenuItem(
+                                              value: item, child: Text(item)))
+                                          .toList(growable: false),
+                                    ),
+                                  ),
+                                  SizedBox(
+                                    width: 170,
+                                    child: DropdownButtonFormField<
+                                        ClipboardSortMode>(
+                                      initialValue: _sortMode,
+                                      decoration: const InputDecoration(
+                                        labelText: 'Sort by',
+                                        border: OutlineInputBorder(),
+                                        isDense: true,
+                                      ),
+                                      onChanged: (value) {
+                                        if (value == null) {
+                                          return;
+                                        }
+                                        setState(() => _sortMode = value);
+                                        _load();
+                                      },
+                                      items: const [
+                                        DropdownMenuItem(
+                                            value: ClipboardSortMode.newest,
+                                            child: Text('Newest')),
+                                        DropdownMenuItem(
+                                            value: ClipboardSortMode.oldest,
+                                            child: Text('Oldest')),
+                                        DropdownMenuItem(
+                                            value: ClipboardSortMode.mostUsed,
+                                            child: Text('Most used')),
+                                      ],
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
                         ),
                       ),
                     ),
-                    FilledButton.icon(
-                      onPressed: _busy ? null : _captureCurrentClipboard,
-                      icon: const Icon(Icons.content_paste_go_rounded),
-                      label: const Text('Capture'),
-                    ),
-                    OutlinedButton.icon(
-                      onPressed: _busy ? null : _createManualEntry,
-                      icon: const Icon(Icons.add_rounded),
-                      label: const Text('New'),
-                    ),
-                    OutlinedButton.icon(
-                      onPressed: _busy ? null : _toggleMonitor,
-                      icon: Icon(_monitorEnabled
-                          ? Icons.pause_rounded
-                          : Icons.play_arrow_rounded),
-                      label: Text(
-                          _monitorEnabled ? 'Stop Monitor' : 'Live Monitor'),
-                    ),
-                    OutlinedButton.icon(
-                      onPressed: _busy ? null : _autoCleanOld,
-                      icon: const Icon(Icons.auto_delete_rounded),
-                      label: const Text('Auto Clean'),
-                    ),
-                    OutlinedButton.icon(
-                      onPressed: _busy ? null : _clearUnpinned,
-                      icon: const Icon(Icons.cleaning_services_rounded),
-                      label: const Text('Clear Unpinned'),
-                    ),
-                    OutlinedButton.icon(
-                      onPressed: _toggleSelectionMode,
-                      icon: Icon(_multiSelect
-                          ? Icons.checklist_rtl_rounded
-                          : Icons.checklist_rounded),
-                      label: Text(_multiSelect ? 'Selection On' : 'Select'),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 12),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [
-                    _MetricCard(
-                        label: 'Total',
-                        value: _stats.total.toString(),
-                        icon: Icons.inventory_2_rounded),
-                    _MetricCard(
-                        label: 'Pinned',
-                        value: _stats.pinned.toString(),
-                        icon: Icons.push_pin_rounded),
-                    _MetricCard(
-                        label: 'Favorites',
-                        value: _stats.favorites.toString(),
-                        icon: Icons.star_rounded),
-                    _MetricCard(
-                        label: 'Sensitive',
-                        value: _stats.sensitive.toString(),
-                        icon: Icons.privacy_tip_rounded),
-                    _MetricCard(
-                        label: 'Last 24h',
-                        value: _stats.last24Hours.toString(),
-                        icon: Icons.schedule_rounded),
-                    _MetricCard(
-                      label: 'Mode',
-                      value: _monitorEnabled ? 'Monitoring' : 'Manual',
-                      icon: _monitorEnabled
-                          ? Icons.podcasts_rounded
-                          : Icons.touch_app_rounded,
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 12),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: [
-                    FilterChip(
-                      label: const Text('Pinned only'),
-                      selected: _pinnedOnly,
-                      onSelected: (value) {
-                        setState(() => _pinnedOnly = value);
-                        _load();
-                      },
-                    ),
-                    FilterChip(
-                      label: const Text('Favorites only'),
-                      selected: _favoritesOnly,
-                      onSelected: (value) {
-                        setState(() => _favoritesOnly = value);
-                        _load();
-                      },
-                    ),
-                    FilterChip(
-                      label: const Text('Last 24 hours'),
-                      selected: _recentOnly,
-                      onSelected: (value) {
-                        setState(() => _recentOnly = value);
-                        _load();
-                      },
-                    ),
-                    FilterChip(
-                      label: const Text('Timeline view'),
-                      selected: _timelineView,
-                      onSelected: (value) =>
-                          setState(() => _timelineView = value),
-                    ),
-                    FilterChip(
-                      label: const Text('Private mode'),
-                      selected: _privateMode,
-                      onSelected: (value) =>
-                          setState(() => _privateMode = value),
-                    ),
-                    FilterChip(
-                      label: const Text('Hide sensitive'),
-                      selected: _hideSensitive,
-                      onSelected: (value) =>
-                          setState(() => _hideSensitive = value),
-                    ),
-                    FilterChip(
-                      label: const Text('Floating widget'),
-                      selected: _showFloatingWidget,
-                      onSelected: (value) =>
-                          setState(() => _showFloatingWidget = value),
-                    ),
-                    FilterChip(
-                      label: const Text('Auto translate capture'),
-                      selected: _autoTranslateOnCapture,
-                      onSelected: (value) =>
-                          setState(() => _autoTranslateOnCapture = value),
-                    ),
-                    SizedBox(
-                      width: 120,
-                      child: TextField(
-                        controller: _translateTargetController,
-                        decoration: const InputDecoration(labelText: 'Lang'),
-                      ),
-                    ),
-                    DropdownButton<String>(
-                      value: _category,
-                      onChanged: (value) {
-                        if (value == null) {
-                          return;
-                        }
-                        setState(() => _category = value);
-                        _load();
-                      },
-                      items: _categories
-                          .map((item) =>
-                              DropdownMenuItem(value: item, child: Text(item)))
-                          .toList(growable: false),
-                    ),
-                    DropdownButton<ClipboardSortMode>(
-                      value: _sortMode,
-                      onChanged: (value) {
-                        if (value == null) {
-                          return;
-                        }
-                        setState(() => _sortMode = value);
-                        _load();
-                      },
-                      items: const [
-                        DropdownMenuItem(
-                            value: ClipboardSortMode.newest,
-                            child: Text('Newest')),
-                        DropdownMenuItem(
-                            value: ClipboardSortMode.oldest,
-                            child: Text('Oldest')),
-                        DropdownMenuItem(
-                            value: ClipboardSortMode.mostUsed,
-                            child: Text('Most used')),
-                      ],
-                    ),
-                    PopupMenuButton<String>(
-                      tooltip: 'Templates',
-                      onSelected: _insertTemplate,
-                      itemBuilder: (context) => _templates.keys
-                          .map((key) => PopupMenuItem<String>(
-                              value: key, child: Text(key)))
-                          .toList(growable: false),
-                      child: const Chip(label: Text('Templates')),
-                    ),
-                    TextButton.icon(
-                      onPressed: _clearFilters,
-                      icon: const Icon(Icons.restart_alt_rounded),
-                      label: const Text('Reset filters'),
-                    ),
-                    if (_multiSelect)
-                      Text('$selectedCount selected',
-                          style: Theme.of(context).textTheme.labelLarge),
-                  ],
-                ),
-                if (_multiSelect && selectedCount > 0) ...[
-                  const SizedBox(height: 8),
-                  Wrap(
-                    spacing: 6,
-                    runSpacing: 6,
-                    children: [
-                      OutlinedButton.icon(
-                        onPressed: () => _bulkPin(true),
-                        icon: const Icon(Icons.push_pin_rounded),
-                        label: const Text('Pin selected'),
-                      ),
-                      OutlinedButton.icon(
-                        onPressed: () => _bulkPin(false),
-                        icon: const Icon(Icons.push_pin_outlined),
-                        label: const Text('Unpin selected'),
-                      ),
-                      OutlinedButton.icon(
-                        onPressed: () => _bulkFavorite(true),
-                        icon: const Icon(Icons.star_rounded),
-                        label: const Text('Favorite selected'),
-                      ),
-                      OutlinedButton.icon(
-                        onPressed: () => _bulkFavorite(false),
-                        icon: const Icon(Icons.star_border_rounded),
-                        label: const Text('Unfavorite selected'),
-                      ),
-                      OutlinedButton.icon(
-                        onPressed: _bulkCopyMerged,
-                        icon: const Icon(Icons.copy_all_rounded),
-                        label: const Text('Copy merged'),
-                      ),
-                      OutlinedButton.icon(
-                        onPressed: _bulkShareSelected,
-                        icon: const Icon(Icons.share_rounded),
-                        label: const Text('Share selected'),
-                      ),
-                      OutlinedButton.icon(
-                        onPressed: _bulkDelete,
-                        icon: const Icon(Icons.delete_sweep_rounded),
-                        label: const Text('Delete selected'),
+                    if (_multiSelect) ...[
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        children: [
+                          OutlinedButton.icon(
+                            onPressed: _toggleSelectAllVisible,
+                            icon: Icon(_allVisibleSelected
+                                ? Icons.deselect_rounded
+                                : Icons.select_all_rounded),
+                            label: Text(_allVisibleSelected
+                                ? 'Clear visible selection'
+                                : 'Select all visible'),
+                          ),
+                          OutlinedButton.icon(
+                            onPressed: selectedCount == 0
+                                ? null
+                                : () => _bulkPin(true),
+                            icon: const Icon(Icons.push_pin_rounded),
+                            label: const Text('Pin'),
+                          ),
+                          OutlinedButton.icon(
+                            onPressed: selectedCount == 0
+                                ? null
+                                : () => _bulkPin(false),
+                            icon: const Icon(Icons.push_pin_outlined),
+                            label: const Text('Unpin'),
+                          ),
+                          OutlinedButton.icon(
+                            onPressed: selectedCount == 0
+                                ? null
+                                : () => _bulkFavorite(true),
+                            icon: const Icon(Icons.star_rounded),
+                            label: const Text('Favorite'),
+                          ),
+                          OutlinedButton.icon(
+                            onPressed: selectedCount == 0
+                                ? null
+                                : () => _bulkFavorite(false),
+                            icon: const Icon(Icons.star_border_rounded),
+                            label: const Text('Unfavorite'),
+                          ),
+                          OutlinedButton.icon(
+                            onPressed:
+                                selectedCount == 0 ? null : _bulkCopyMerged,
+                            icon: const Icon(Icons.copy_all_rounded),
+                            label: const Text('Copy merged'),
+                          ),
+                          OutlinedButton.icon(
+                            onPressed:
+                                selectedCount == 0 ? null : _bulkShareSelected,
+                            icon: const Icon(Icons.share_rounded),
+                            label: const Text('Share'),
+                          ),
+                          OutlinedButton.icon(
+                            onPressed: selectedCount == 0 ? null : _bulkDelete,
+                            icon: const Icon(Icons.delete_sweep_rounded),
+                            label: const Text('Delete'),
+                          ),
+                        ],
                       ),
                     ],
-                  ),
-                ],
-                const SizedBox(height: 12),
-                Expanded(
-                  child: _isLoading
-                      ? const Center(child: CircularProgressIndicator())
-                      : _items.isEmpty
-                          ? const Center(child: Text('No clipboard items yet.'))
-                          : _timelineView
-                              ? _buildTimelineList()
-                              : _buildFlatList(),
+                    const SizedBox(height: 10),
+                    Flexible(
+                      child: AnimatedSwitcher(
+                        duration: const Duration(milliseconds: 280),
+                        switchInCurve: Curves.easeOutCubic,
+                        switchOutCurve: Curves.easeInCubic,
+                        transitionBuilder: (child, animation) {
+                          return FadeTransition(
+                            opacity: animation,
+                            child: SlideTransition(
+                              position: Tween<Offset>(
+                                begin: const Offset(0, 0.03),
+                                end: Offset.zero,
+                              ).animate(animation),
+                              child: child,
+                            ),
+                          );
+                        },
+                        child: _buildAnimatedContent(),
+                      ),
+                    ),
+                  ],
                 ),
-              ],
+              ),
             ),
             if (_showFloatingWidget && _items.isNotEmpty)
               Positioned(
@@ -1005,162 +1691,329 @@ class _ClipboardPageState extends State<ClipboardPage> {
 
   Widget _buildFlatList() {
     return ListView.separated(
+      key: ValueKey<String>('flat-$_listStateKey'),
+      shrinkWrap: true,
+      physics: const NeverScrollableScrollPhysics(),
       itemCount: _items.length,
       separatorBuilder: (_, __) => const SizedBox(height: 8),
-      itemBuilder: (context, index) => _buildEntryCard(_items[index]),
+      itemBuilder: (context, index) => _buildAnimatedCard(_items[index], index),
     );
   }
 
-  Widget _buildTimelineList() {
-    final groups = <String, List<ClipboardEntry>>{};
-    for (final item in _items) {
-      final local = item.createdAt.toLocal();
-      final key =
-          '${local.year}-${local.month.toString().padLeft(2, '0')}-${local.day.toString().padLeft(2, '0')}';
-      groups.putIfAbsent(key, () => <ClipboardEntry>[]).add(item);
+  Widget _buildGridList() {
+    return GridView.builder(
+      key: ValueKey<String>('grid-$_listStateKey'),
+      shrinkWrap: true,
+      physics: const NeverScrollableScrollPhysics(),
+      gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+        maxCrossAxisExtent: 380,
+        mainAxisSpacing: 10,
+        crossAxisSpacing: 10,
+        childAspectRatio: 0.78,
+      ),
+      itemCount: _items.length,
+      itemBuilder: (context, index) => _buildAnimatedCard(_items[index], index),
+    );
+  }
+
+  Widget _buildMasonryList() {
+    return MasonryGridView.count(
+      key: ValueKey<String>('masonry-$_listStateKey'),
+      shrinkWrap: true,
+      physics: const NeverScrollableScrollPhysics(),
+      crossAxisCount: MediaQuery.of(context).size.width < 960 ? 2 : 3,
+      mainAxisSpacing: 10,
+      crossAxisSpacing: 10,
+      itemCount: _items.length,
+      itemBuilder: (context, index) => _buildAnimatedCard(_items[index], index),
+    );
+  }
+
+  Widget _buildAnimatedCard(ClipboardEntry item, int index) {
+    final delayFactor = index > 8 ? 8 : index;
+    return TweenAnimationBuilder<double>(
+      key: ValueKey<String>('entry-${item.id}-${_listStateKey.hashCode}'),
+      tween: Tween<double>(begin: 0, end: 1),
+      duration: Duration(milliseconds: 180 + (delayFactor * 24)),
+      curve: Curves.easeOutCubic,
+      builder: (context, value, child) {
+        return Opacity(
+          opacity: value,
+          child: Transform.translate(
+            offset: Offset(0, (1 - value) * 12),
+            child: child,
+          ),
+        );
+      },
+      child: _buildEntryCard(item),
+    );
+  }
+
+  Widget _buildAnimatedContent() {
+    if (_isLoading) {
+      return const Center(
+        key: ValueKey<String>('loading-state'),
+        child: CircularProgressIndicator(),
+      );
+    }
+    if (_items.isEmpty) {
+      return const Center(
+        key: ValueKey<String>('empty-state'),
+        child: Text('No clipboard items yet.'),
+      );
     }
 
-    final sortedKeys = groups.keys.toList(growable: false)
-      ..sort((a, b) => b.compareTo(a));
-
-    final widgets = <Widget>[];
-    for (final key in sortedKeys) {
-      widgets.add(Padding(
-        padding: const EdgeInsets.fromLTRB(4, 10, 4, 6),
-        child: Text(key, style: Theme.of(context).textTheme.titleMedium),
-      ));
-      widgets.addAll(groups[key]!.map(_buildEntryCard));
-      widgets.add(const SizedBox(height: 8));
-    }
-
-    return ListView(children: widgets);
+    return KeyedSubtree(
+      key: ValueKey<String>(_listStateKey),
+      child: switch (_viewMode) {
+        ClipboardViewMode.list => _buildFlatList(),
+        ClipboardViewMode.grid => _buildGridList(),
+        ClipboardViewMode.masonry => _buildMasonryList(),
+      },
+    );
   }
 
   Widget _buildEntryCard(ClipboardEntry item) {
+    final scheme = Theme.of(context).colorScheme;
+    final compactCard = _viewMode == ClipboardViewMode.grid;
     final sensitiveHidden = _hideSensitive && item.isSensitive;
     final displayText =
         sensitiveHidden ? '•••••••••• (Sensitive hidden)' : item.shortPreview;
+    final tagText = item.tags.isEmpty ? null : item.tags.join(' • ');
+
+    final accentColor = item.isPinned
+        ? scheme.primary
+        : item.isFavorite
+            ? scheme.tertiary
+            : scheme.outlineVariant;
 
     return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                if (_multiSelect)
-                  Checkbox(
-                    value: _selectedIds.contains(item.id),
-                    onChanged: (_) => _toggleSelected(item.id),
+      elevation: 0,
+      margin: EdgeInsets.zero,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(color: accentColor.withValues(alpha: 0.55)),
+      ),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(14),
+        onTap: _multiSelect
+            ? () => _toggleSelected(item.id)
+            : () => _copyEntry(item),
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  if (_multiSelect)
+                    Checkbox(
+                      value: _selectedIds.contains(item.id),
+                      onChanged: (_) => _toggleSelected(item.id),
+                    ),
+                  Expanded(
+                    child: Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        Chip(
+                          visualDensity: VisualDensity.compact,
+                          label: Text(item.type.toUpperCase()),
+                        ),
+                        Chip(
+                          visualDensity: VisualDensity.compact,
+                          label: Text(item.category),
+                        ),
+                        Chip(
+                          visualDensity: VisualDensity.compact,
+                          label: Text(item.source),
+                        ),
+                        if (item.isPinned)
+                          const Chip(
+                            visualDensity: VisualDensity.compact,
+                            avatar: Icon(Icons.push_pin_rounded, size: 16),
+                            label: Text('Pinned'),
+                          ),
+                        if (item.isFavorite)
+                          const Chip(
+                            visualDensity: VisualDensity.compact,
+                            avatar: Icon(Icons.star_rounded, size: 16),
+                            label: Text('Favorite'),
+                          ),
+                      ],
+                    ),
                   ),
-                if (item.isPinned)
-                  const Padding(
-                    padding: EdgeInsets.only(right: 6),
-                    child: Icon(Icons.push_pin_rounded, size: 16),
+                  PopupMenuButton<String>(
+                    tooltip: 'More actions',
+                    onSelected: (action) =>
+                        _handleEntryMenuAction(item, action),
+                    itemBuilder: (context) => const [
+                      PopupMenuItem(
+                          value: 'quick_replace',
+                          child: Text('Quick replace + copy')),
+                      PopupMenuItem(
+                          value: 'duplicate', child: Text('Duplicate')),
+                      PopupMenuItem(value: 'edit', child: Text('Edit')),
+                      PopupMenuItem(value: 'share', child: Text('Share')),
+                      PopupMenuItem(
+                          value: 'ai_rewrite', child: Text('AI rewrite')),
+                      PopupMenuItem(
+                          value: 'ai_summarize', child: Text('AI summarize')),
+                      PopupMenuItem(
+                          value: 'ai_translate', child: Text('AI translate')),
+                      PopupMenuItem(
+                          value: 'context', child: Text('Context action')),
+                      PopupMenuDivider(),
+                      PopupMenuItem(value: 'delete', child: Text('Delete')),
+                    ],
                   ),
-                if (item.isFavorite)
-                  const Padding(
-                    padding: EdgeInsets.only(right: 6),
-                    child: Icon(Icons.star_rounded, size: 16),
-                  ),
-                Expanded(
-                  child: Text(
-                    '${item.type} • ${item.category} • ${item.source}',
-                    style: Theme.of(context).textTheme.labelLarge,
-                  ),
-                ),
-                Text(_formatDate(item.createdAt),
-                    style: Theme.of(context).textTheme.bodySmall),
-              ],
-            ),
-            const SizedBox(height: 10),
-            SelectableText(displayText, maxLines: 4),
-            const SizedBox(height: 6),
-            Text(
-              '${item.charCount} chars • copied ${item.copyCount}x${item.lastCopiedAt == null ? '' : ' • last ${_formatDate(item.lastCopiedAt!)}'}${item.tags.isEmpty ? '' : ' • tags: ${item.tags.join('/')}'}',
-              style: Theme.of(context).textTheme.bodySmall,
-            ),
-            if (item.type == 'link' && !sensitiveHidden)
-              Padding(
-                padding: const EdgeInsets.only(top: 6),
-                child: Text(
-                  'Preview: ${_linkPreview(item.content)}',
-                  style: Theme.of(context).textTheme.bodySmall,
-                ),
+                ],
               ),
-            const SizedBox(height: 10),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                OutlinedButton.icon(
-                  onPressed: () => _copyEntry(item),
-                  icon: const Icon(Icons.copy_rounded),
-                  label: const Text('Copy'),
+              const SizedBox(height: 8),
+              if (item.type == 'image' && item.imagePath != null)
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(10),
+                  child: Container(
+                    width: double.infinity,
+                    constraints:
+                        const BoxConstraints(minHeight: 120, maxHeight: 220),
+                    color:
+                        scheme.surfaceContainerHighest.withValues(alpha: 0.35),
+                    child: Image.file(
+                      File(item.imagePath!),
+                      fit: BoxFit.cover,
+                      errorBuilder: (context, error, stackTrace) {
+                        return Padding(
+                          padding: const EdgeInsets.all(12),
+                          child: Text(
+                            'Image preview unavailable',
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                )
+              else
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(10),
+                    color:
+                        scheme.surfaceContainerHighest.withValues(alpha: 0.35),
+                  ),
+                  child: SelectableText(displayText,
+                      maxLines: compactCard ? 3 : 5),
                 ),
-                OutlinedButton.icon(
-                  onPressed: () => _quickReplaceAndCopy(item),
-                  icon: const Icon(Icons.find_replace_rounded),
-                  label: const Text('Quick Replace'),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  Text(
+                    '${item.charCount} chars',
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                  Text(
+                    'copied ${item.copyCount}x',
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                  if (item.lastCopiedAt != null)
+                    Text(
+                      'last ${_formatDate(item.lastCopiedAt!)}',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  if (!compactCard && tagText != null)
+                    Text(
+                      'tags: $tagText',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  Text(
+                    _formatDate(item.createdAt),
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                ],
+              ),
+              if (item.type == 'link' && !sensitiveHidden)
+                FutureBuilder<String?>(
+                  future: _fetchLinkTitle(item.content),
+                  builder: (context, snapshot) {
+                    final previewText = snapshot.data?.isNotEmpty == true
+                        ? snapshot.data!
+                        : _linkPreview(item.content);
+                    return Padding(
+                      padding: const EdgeInsets.only(top: 6),
+                      child: Text(
+                        'Preview: $previewText',
+                        style: Theme.of(context).textTheme.bodySmall,
+                        maxLines: compactCard ? 1 : 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    );
+                  },
                 ),
-                OutlinedButton.icon(
-                  onPressed: () => _createManualEntry(seed: item.content),
-                  icon: const Icon(Icons.note_add_rounded),
-                  label: const Text('Duplicate'),
+              const SizedBox(height: 10),
+              if (compactCard)
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  children: [
+                    Tooltip(
+                      message: 'Copy',
+                      child: IconButton.filledTonal(
+                        onPressed: () => _copyEntry(item),
+                        icon: const Icon(Icons.copy_rounded),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Tooltip(
+                      message: item.isPinned ? 'Unpin' : 'Pin',
+                      child: IconButton(
+                        onPressed: () => _togglePin(item),
+                        icon: Icon(item.isPinned
+                            ? Icons.push_pin_outlined
+                            : Icons.push_pin_rounded),
+                      ),
+                    ),
+                    Tooltip(
+                      message: item.isFavorite ? 'Unfavorite' : 'Favorite',
+                      child: IconButton(
+                        onPressed: () => _toggleFavorite(item),
+                        icon: Icon(item.isFavorite
+                            ? Icons.star_border_rounded
+                            : Icons.star_rounded),
+                      ),
+                    ),
+                  ],
+                )
+              else
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    FilledButton.icon(
+                      onPressed: () => _copyEntry(item),
+                      icon: const Icon(Icons.copy_rounded),
+                      label: const Text('Copy'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: () => _togglePin(item),
+                      icon: Icon(item.isPinned
+                          ? Icons.push_pin_outlined
+                          : Icons.push_pin_rounded),
+                      label: Text(item.isPinned ? 'Unpin' : 'Pin'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: () => _toggleFavorite(item),
+                      icon: Icon(item.isFavorite
+                          ? Icons.star_border_rounded
+                          : Icons.star_rounded),
+                      label: Text(item.isFavorite ? 'Unfavorite' : 'Favorite'),
+                    ),
+                  ],
                 ),
-                OutlinedButton.icon(
-                  onPressed: () => _editEntry(item),
-                  icon: const Icon(Icons.edit_rounded),
-                  label: const Text('Edit'),
-                ),
-                OutlinedButton.icon(
-                  onPressed: () => _shareEntry(item),
-                  icon: const Icon(Icons.share_rounded),
-                  label: const Text('Share'),
-                ),
-                OutlinedButton.icon(
-                  onPressed: () => _togglePin(item),
-                  icon: Icon(item.isPinned
-                      ? Icons.push_pin_outlined
-                      : Icons.push_pin_rounded),
-                  label: Text(item.isPinned ? 'Unpin' : 'Pin'),
-                ),
-                OutlinedButton.icon(
-                  onPressed: () => _toggleFavorite(item),
-                  icon: Icon(item.isFavorite
-                      ? Icons.star_border_rounded
-                      : Icons.star_rounded),
-                  label: Text(item.isFavorite ? 'Unfavorite' : 'Favorite'),
-                ),
-                OutlinedButton.icon(
-                  onPressed: () => _runAiRewrite(item),
-                  icon: const Icon(Icons.auto_fix_high_rounded),
-                  label: const Text('AI Rewrite'),
-                ),
-                OutlinedButton.icon(
-                  onPressed: () => _runAiSummarize(item),
-                  icon: const Icon(Icons.summarize_rounded),
-                  label: const Text('Summarize'),
-                ),
-                OutlinedButton.icon(
-                  onPressed: () => _runAiTranslate(item),
-                  icon: const Icon(Icons.translate_rounded),
-                  label: const Text('Translate'),
-                ),
-                OutlinedButton.icon(
-                  onPressed: () => _contextAction(item),
-                  icon: const Icon(Icons.auto_awesome_motion_rounded),
-                  label: const Text('Context Action'),
-                ),
-                OutlinedButton.icon(
-                  onPressed: () => _deleteEntry(item),
-                  icon: const Icon(Icons.delete_outline),
-                  label: const Text('Delete'),
-                ),
-              ],
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );

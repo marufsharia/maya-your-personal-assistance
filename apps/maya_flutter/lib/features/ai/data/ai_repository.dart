@@ -1,15 +1,51 @@
 import '../domain/ai_history_entry.dart';
 import '../domain/ai_provider.dart';
+import '../domain/ai_runtime_settings.dart';
 import 'ai_api_client.dart';
 import 'ai_history_store.dart';
+import 'ai_runtime_settings_store.dart';
 
 class AiRepository implements AiProvider {
-  AiRepository({AiApiClient? apiClient, AiHistoryStore? historyStore})
-      : _apiClient = apiClient ?? AiApiClient(),
-        _historyStore = historyStore ?? AiHistoryStore();
+  AiRepository({
+    AiApiClient? apiClient,
+    AiHistoryStore? historyStore,
+    AiRuntimeSettingsStore? runtimeSettingsStore,
+  })  : _apiClient = apiClient ?? AiApiClient(),
+        _historyStore = historyStore ?? AiHistoryStore(),
+        _runtimeSettingsStore =
+            runtimeSettingsStore ?? AiRuntimeSettingsStore();
 
   final AiApiClient _apiClient;
   final AiHistoryStore _historyStore;
+  final AiRuntimeSettingsStore _runtimeSettingsStore;
+
+  Future<AiRuntimeSettings> loadRuntimeSettings() async {
+    final local = await _runtimeSettingsStore.load();
+    _apiClient.setBaseUrl(local.baseUrl);
+    try {
+      final remote = await _apiClient.getRuntimeSettings();
+      return AiRuntimeSettings(
+        baseUrl: local.baseUrl,
+        provider: (remote['provider'] as String?) ?? local.provider,
+        model: (remote['model'] as String?) ?? local.model,
+        geminiApiKey: local.geminiApiKey,
+      );
+    } catch (_) {
+      return local;
+    }
+  }
+
+  Future<void> saveRuntimeSettings(AiRuntimeSettings settings) async {
+    _apiClient.setBaseUrl(settings.baseUrl);
+    await _runtimeSettingsStore.save(settings);
+    await _apiClient.setRuntimeSettings(
+      provider: settings.provider,
+      model: settings.model,
+      geminiApiKey: settings.geminiApiKey.trim().isEmpty
+          ? null
+          : settings.geminiApiKey.trim(),
+    );
+  }
 
   @override
   Future<bool> checkHealth() => _apiClient.checkHealth();

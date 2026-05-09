@@ -22,10 +22,12 @@ class VoiceRecognitionService {
 
   Future<void> startListening({
     required void Function(SpeechRecognitionResult result) onResult,
+    required void Function(double level) onSoundLevelChange,
     String? localeId,
   }) {
     return _speech.listen(
       onResult: onResult,
+      onSoundLevelChange: onSoundLevelChange,
       localeId: localeId,
       listenOptions: SpeechListenOptions(
         partialResults: true,
